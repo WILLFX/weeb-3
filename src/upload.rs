@@ -14,7 +14,7 @@ use crate::{
     secure_vault::{
         secure_create_feed_update_soc_with_stamp, secure_ensure_feed_owner, secure_stamp_chunk,
     },
-    seek_next_feed_update_index, strip_hex_prefix, transfer_pause_enabled, wait_transfer_unpaused,
+    seek_next_feed_update_index, strip_hex_prefix, transfer_pause_enabled,
 };
 
 use async_std::sync::Arc;
@@ -44,6 +44,7 @@ pub(crate) type ChunkUploadRequest = (
     mpsc::Sender<bool>,
     mpsc::Sender<bool>,
     Option<UploadProgressSender>,
+    Option<crate::retrieval_conventions::RetrieveAdmission>,
 );
 pub(crate) type ChunkUploadSender = mpsc::Sender<ChunkUploadRequest>;
 type StampFuture = Pin<Box<dyn Future<Output = (u64, Option<StampedChunk>)>>>;
@@ -257,6 +258,7 @@ async fn enqueue_stamped_chunk(
             result_chan_out,
             slot_chan_out,
             progress.clone(),
+            None,
         ))
         .ok()?;
 
@@ -326,6 +328,7 @@ async fn pushsync_attempt(
     control: StreamControl,
     refresh_chan: mpsc::Sender<RefreshmentInstruction>,
     result_chan: mpsc::Sender<bool>,
+    bounded: bool,
 ) {
     let ReservedPushPeer {
         peer,
@@ -334,7 +337,17 @@ async fn pushsync_attempt(
         session,
     } = selected;
     // This task retains protocol and accounting ownership through its receipt.
-    let success = pushsync_handler(peer, caddr, data, cstamp0, control, session).await;
+    let connection_id = session.connection_id();
+    let attempt = pushsync_handler(peer, caddr, data, cstamp0, control, session);
+    let success = if bounded {
+        match async_std::future::timeout(Duration::from_secs(15), attempt).await {
+            Ok(success) => success,
+            Err(_) => {
+                crate::accounting::retire_timed_out_session(&accounting_peer, connection_id, &refresh_chan);
+                false
+            }
+        }
+    } else { attempt.await };
     if success {
         apply_credit(&accounting_peer, req_price, &refresh_chan);
     } else {
@@ -554,6 +567,7 @@ pub async fn upload_resource(
             result_chan_out,
             slot_chan_out,
             progress.clone(),
+            None,
         ))
         .is_err()
     {
@@ -1115,6 +1129,7 @@ pub async fn push_chunk(
     physical_connections: &PhysicalConnectionMap,
     refresh_chan: &mpsc::Sender<RefreshmentInstruction>,
     transfer_paused: Option<Arc<TransferPause>>,
+    admission: Option<crate::retrieval_conventions::RetrieveAdmission>,
 ) -> Vec<u8> {
     if (!soc && data.len() > CHUNK_WITH_SPAN_SIZE) || data.len() > SOC_CHUNK_SIZE {
         return vec![];
@@ -1139,7 +1154,7 @@ pub async fn push_chunk(
         |successes, errors| successes >= PUSH_CHUNK_CONFIRMATION_PEERS || errors >= max_error;
     let paused = || transfer_paused.as_ref().is_some_and(transfer_pause_enabled);
 
-    while !finished(success_count, error_count) {
+    while !finished(success_count, error_count) && admission.as_ref().is_none_or(|a| a.is_open()) {
         drain_push_attempt_results(
             &attempt_in,
             &mut in_flight,
@@ -1152,7 +1167,7 @@ pub async fn push_chunk(
         }
 
         if let Some(paused) = &transfer_paused {
-            wait_transfer_unpaused(paused).await;
+            if !crate::retrieval_conventions::wait_transfer_unpaused_for_admission(paused, &admission).await { break; }
             drain_push_attempt_results(
                 &attempt_in,
                 &mut in_flight,
@@ -1194,7 +1209,7 @@ pub async fn push_chunk(
 
         let mut selected_peer: Option<ReservedPushPeer> = None;
 
-        while selected_peer.is_none() {
+        while selected_peer.is_none() && admission.as_ref().is_none_or(|a| a.is_open()) {
             drain_push_attempt_results(
                 &attempt_in,
                 &mut in_flight,
@@ -1276,7 +1291,7 @@ pub async fn push_chunk(
             break;
         };
 
-        if paused() {
+        if paused() || admission.as_ref().is_some_and(|a| !a.is_open()) {
             cancel_reserve(&selected_peer.accounting, selected_peer.price);
             continue;
         }
@@ -1288,6 +1303,7 @@ pub async fn push_chunk(
         let cstamp00 = cstamp0.clone();
         let control0 = control.clone();
 
+        let bounded = admission.is_some();
         wasm_bindgen_futures::spawn_local(async move {
             pushsync_attempt(
                 selected_peer,
@@ -1297,6 +1313,7 @@ pub async fn push_chunk(
                 control0,
                 refresh_chan,
                 attempt_out,
+                bounded,
             )
             .await;
         });

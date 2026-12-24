@@ -362,6 +362,7 @@ impl Weeb3 {
             chan_out,
             slot_chan_out,
             None,
+            None,
         ));
 
         let result = chan_in.recv().await.unwrap_or(false);
@@ -1919,19 +1920,18 @@ impl Weeb3 {
             while let Ok(incoming_request) = self.chunk_push_port.1.recv().await {
                 for incoming_request in drain_ready(Some(incoming_request), &self.chunk_push_port.1)
                 {
-                    let (d, soc, checkad, stamp, feedback, slot_feedback, progress) =
+                    let (d, soc, checkad, stamp, feedback, slot_feedback, progress, admission) =
                         incoming_request;
 
-                    if feedback.is_closed() {
+                    if feedback.is_closed() || admission.as_ref().is_some_and(|a| !a.is_open()) {
                         let _ = slot_feedback.try_send(true);
                         continue;
                     }
 
-                    wait_transfer_unpaused(&self.transfer_paused).await;
+                    if !wait_transfer_unpaused_for_admission(&self.transfer_paused, &admission).await { continue; }
+                    let Some(permit) = retrieval_conventions::acquire_retrieve_permit(&push_sem, admission.as_ref()).await else { continue; };
 
-                    let permit = push_sem.acquire_arc().await;
-
-                    if feedback.is_closed() {
+                    if feedback.is_closed() || admission.as_ref().is_some_and(|a| !a.is_open()) {
                         let _ = slot_feedback.try_send(true);
                         drop(permit);
                         continue;
@@ -1945,7 +1945,7 @@ impl Weeb3 {
                     let log_start_ms = self.log_start_ms;
                     let transfer_paused = self.transfer_paused.clone();
                     spawn_local(async move {
-                        wait_transfer_unpaused(&transfer_paused).await;
+                        if !wait_transfer_unpaused_for_admission(&transfer_paused, &admission).await { return; }
                         let address = {
                             let _permit = permit;
                             push_chunk(
@@ -1959,11 +1959,16 @@ impl Weeb3 {
                                 &wings.physical_connections,
                                 &refreshment,
                                 Some(transfer_paused.clone()),
+                                admission.clone(),
                             )
                             .await
                         };
                         let _ = slot_feedback.try_send(true);
 
+                        if admission.is_some() {
+                            let _ = feedback.try_send(!address.is_empty());
+                            return; // The application performs bounded, exact full-object readback.
+                        }
                         let chunk = if !address.is_empty() {
                             wait_transfer_unpaused(&transfer_paused).await;
                             retrieve_check_chunk(
@@ -2005,6 +2010,7 @@ impl Weeb3 {
                                         feedback,
                                         slot_feedback,
                                         progress,
+                                        admission,
                                     ));
                                 }
                             }

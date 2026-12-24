@@ -112,6 +112,7 @@ tar = { git = "https://github.com/alexcrichton/tar-rs.git" }
 mime_guess = { git = "https://github.com/abonander/mime_guess.git", default-features = false }
 indexed_db_futures = { git = "https://github.com/Alorel/rust-indexed-db.git" }
 base64 = "0.22.1"
+sha2 = "0.10.9"
 async-lock = "3.4.2"
 
 [target.'cfg(target_arch = "wasm32")'.dev-dependencies]

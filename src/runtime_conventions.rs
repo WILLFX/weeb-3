@@ -1,6 +1,28 @@
 use crate::*;
 
 impl Weeb3 {
+    // Bound the decoded span before requesting leaves. Expiring a read closes
+    // its own retrieval scope without resetting peer connections or accounting.
+    pub(crate) async fn review_resource(&self, address: Vec<u8>) -> Option<Vec<u8>> {
+        static SLOTS: async_lock::Semaphore = async_lock::Semaphore::new(4);
+        let _slot = SLOTS.try_acquire()?;
+        let cancel = crate::retrieval_conventions::RetrieveCancelRegistry::default();
+        let token = cancel.register("review".into(), 1).await;
+        let read = async {
+            let root = crate::retrieval::retrieve_decoded_data_root(
+                &address, &self.chunk_port.0, token.clone(),
+            ).await?;
+            if !(1..=262144).contains(&root.span) { return None; }
+            let end = root.span - 1;
+            crate::retrieval::retrieve_data_range_from_root(
+                root, 0, end, false, &self.chunk_port.0, &[], token.clone(),
+            ).await
+        };
+        let result = async_std::future::timeout(std::time::Duration::from_secs(120), read).await;
+        cancel.register("review".into(), 2).await;
+        result.ok().flatten()
+    }
+
     pub(crate) fn runtime_is_started(&self) -> bool {
         self.runtime_started.load(Ordering::Acquire)
     }

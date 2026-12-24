@@ -518,12 +518,13 @@
                 return s.lastAccounts;
             }
 
-            async function ensureInjectedChain(provider, targetChainId) {
+            async function ensureInjectedChain(provider, targetChainId, strict = false, currentSession = () => true) {
                 const expected = normalizeChainIdToHex(targetChainId);
                 let current = normalizeChainIdToHex(
                     await provider.request({ method: "eth_chainId" })
                 );
 
+                if (!currentSession()) throw Error("SESSION_CHANGED");
                 if (current === expected) return current;
 
                 try {
@@ -532,6 +533,7 @@
                         params: [{ chainId: expected }],
                     });
                 } catch (e) {
+                    if (strict) throw e;
                     const network = NETWORKS[targetChainId];
                     if (network && (e?.code === 4902 || String(e?.message || e).includes("4902"))) {
                         await provider.request({
@@ -554,24 +556,31 @@
                 );
             }
 
+            async function connectInjected(provider, targetChainId, current = () => true, strict = false) {
+                if (!current()) throw Error("SESSION_CHANGED");
+                const accounts = await provider.request({method: "eth_requestAccounts"});
+                if (!current()) throw Error("SESSION_CHANGED");
+                const chainId = await ensureInjectedChain(provider, targetChainId, strict, current);
+                if (!current()) throw Error("SESSION_CHANGED");
+                return {ok:true, accounts, chainId, via:"injected"};
+            }
+            // The verified role session chooses between the two approved networks.
+            if (location.origin === "https://localhost:8080" && window === top) {
+                Object.defineProperty(window, "weeb3ConnectInjectedApp", {
+                    value: (provider, current, chain) => {
+                        if (getState().provider || provider?.isWalletConnect) throw Error("INJECTED_REQUIRED");
+                        if (![10200,11155111].includes(chain)) throw Error("INVALID_NETWORK");
+                        return connectInjected(provider, chain, current, true);
+                    }
+                });
+            }
             window.weeb3EnsureEip1193 = async function(projectId, requestedChainId) {
                 try {
                     const s = getState();
                     const targetChainId = targetWalletChainId(requestedChainId);
 
                     if (window.ethereum?.request && !s.provider) {
-                        const accounts = await window.ethereum.request({
-                            method: "eth_requestAccounts",
-                        });
-
-                        const chainId = await ensureInjectedChain(window.ethereum, targetChainId);
-
-                        return {
-                            ok: true,
-                            accounts,
-                            chainId,
-                            via: "injected",
-                        };
+                        return await connectInjected(window.ethereum, targetChainId);
                     }
 
                     const provider = await connectWithRelayFallback(projectId, targetChainId);

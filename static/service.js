@@ -699,6 +699,15 @@ async function forwardRequestToRust(request, clientId, resultingClientId) {
 
     const status = Number(response.status || (response.ok ? 200 : 404));
     const headers = new Headers(response.headers);
+  if (SCOPE.origin === 'https://localhost:8080') {
+    // Raw and collection URLs must not supply scripts or worker code to the
+    // privileged shell. Navigations execute only under an opaque sandbox.
+    if (['script', 'worker', 'sharedworker', 'serviceworker', 'object', 'embed'].includes(request.destination)) {
+      return new Response('Unsupported active resource', {status: 403});
+    }
+    headers.append('Content-Security-Policy', 'sandbox allow-scripts');
+    headers.set('X-Content-Type-Options', 'nosniff');
+  }
 
     if (!response.ok) {
       return new Response(response.error || "weeb-3 request failed", {

@@ -672,6 +672,9 @@ async fn bzz_view_request_is_current(
     false
 }
 
+#[path = "isolated_moderator.rs"]
+mod isolated_moderator;
+
 pub(super) async fn open_bzz_resource(weeb3: InterfaceNode, resource: String) {
     let view_generation = crate::stream::begin_result_view_request();
     let stream_files = stream_files_when_available();
@@ -679,6 +682,38 @@ pub(super) async fn open_bzz_resource(weeb3: InterfaceNode, resource: String) {
         .start_progress("bzz", &resource, "resolve", None, "resolving")
         .await;
     if !bzz_view_request_is_current(&weeb3, &progress_id, view_generation).await {
+        return;
+    }
+
+    // Decide before streaming or legacy acquisition. A protected launch never
+    // falls through to the unsandboxed website renderer, even on read failure.
+    if isolated_moderator::matches_release(&resource) {
+        let result = isolated_moderator::load(&weeb3, &resource, view_generation).await;
+        if !bzz_view_request_is_current(&weeb3, &progress_id, view_generation).await {
+            return;
+        }
+        let (status, message, ok) = match result {
+            Ok(frame) => {
+                replace_result_view(&frame);
+                let archive = if crate::bzz_stream::parse_bzz_resource(&resource)
+                    .is_some_and(|r| r.path == "isolated-publisher") { "publisher.tar" } else { "moderator.tar" };
+                append_download_button(archive.into(), {
+                    let node = weeb3.clone();
+                    move |filename| {
+                        let node = node.clone();
+                        let resource = resource.clone();
+                        let filename = filename.to_owned();
+                        spawn_local(async move { download_bzz_resource(node, resource, filename).await; });
+                    }
+                });
+                ("complete", "Verified application files delivered to isolated frame", true)
+            }
+            Err(reason) => {
+                render_text_result(reason);
+                ("failed", reason, false)
+            }
+        };
+        weeb3.finish_progress(&progress_id, status, message, ok).await;
         return;
     }
 
@@ -986,6 +1021,10 @@ pub(super) fn render_canonical_bzz_frame(
     let Ok(frame) = document.create_element("iframe") else {
         return;
     };
+    // The local capability host must never run other collections in its own origin.
+    if isolated_moderator::on_local_shell() && frame.set_attribute("sandbox", "allow-scripts").is_err() {
+        return;
+    }
     let _ = frame.set_attribute("srcdoc", &srcdoc_with_base(index_html, url));
     let _ = frame.set_attribute("data-src", url);
     let _ = frame.set_attribute("width", "100%");
@@ -1075,6 +1114,12 @@ pub(super) fn create_element_wmt(mime: &str, blob_url: &str) -> Element {
         return element;
     }
 
+    if isolated_moderator::on_local_shell() {
+        // Arbitrary Blob documents inherit their creator's origin.
+        let element = document.create_element("div").unwrap();
+        element.set_text_content(Some("Use Download to inspect this resource separately."));
+        return element;
+    }
     let element = document.create_element("embed").unwrap();
     let _ = element.set_attribute("src", blob_url);
     let _ = element.set_attribute("type", mime);

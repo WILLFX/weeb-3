@@ -24,6 +24,8 @@ const TRANSFER_NODE_OPERATIONS = new Set([
   "acquireFeed",
   "upload",
   "pushChunk",
+  "publisherPush",
+  "reviewResource",
   "resolveBzz",
   "acquireRange"
 ]);

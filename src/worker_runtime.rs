@@ -143,6 +143,14 @@ impl Weeb3WorkerRuntime {
         let op = required_string(message, "op")?;
 
         match op.as_str() {
+            "publisherPush" if network_id == 10 => self.publisher_push(message).await,
+            "reviewResource" if network_id == 10 => {
+                let address = hex::decode(required_string(message, "address")?)
+                    .ok().filter(|v| v.len() == 32)
+                    .ok_or_else(|| error_response(400, "Invalid review reference"))?;
+                self.inner.review_resource(address).await.map(bytes_response)
+                    .ok_or_else(|| error_response(503, "Review resource unavailable"))
+            }
             "connectBootnodes" => self.connect_bootnodes_response(message, network_id).await,
             "connections" => {
                 let response = ok_response();
@@ -372,6 +380,37 @@ impl Weeb3WorkerRuntime {
             return Ok(response);
         }
         Ok(bytes_response(result))
+    }
+
+    // Only raw content-addressed chunks, already stamped inside Publisher.
+    // Closing admission stops further retries without resetting the shared node.
+    async fn publisher_push(&self, message: &Object) -> Result<Object, Object> {
+        static SLOT: async_lock::Semaphore = async_lock::Semaphore::new(1);
+        let _slot = SLOT.try_acquire().ok_or_else(|| error_response(429, "Upload busy"))?;
+        let data = bytes_from_js(message, "data").filter(|b| (8..=4104).contains(&b.len()))
+            .ok_or_else(|| error_response(400, "Invalid chunk"))?;
+        let address = crate::content_address(&data);
+        let stamp = bytes_from_js(message, "stamp").filter(|s| s.len() == 113)
+            .ok_or_else(|| error_response(400, "Invalid stamp"))?;
+        if address.len() != 32 || hex::encode(&address) != required_string(message, "address")?
+            || stamp[32..34] != [0, 0] || stamp[34..36] != address[..2]
+            || stamp[36..39] != [0; 3] || stamp[39] >= 4 || stamp[40..48] == [0; 8]
+            || !matches!(stamp[112], 27 | 28)
+        {
+            return Err(error_response(400, "Chunk or stamp mismatch"));
+        }
+        let admission = crate::retrieval_conventions::RetrieveAdmission::new();
+        let _close = admission.close_on_drop();
+        let (sender, receiver) = crate::mpsc::bounded::<bool>(1);
+        let (slots, _) = crate::mpsc::bounded::<bool>(1);
+        self.inner.chunk_push_port.0.try_send((
+            data, false, address, stamp, sender, slots, None, Some(admission),
+        )).map_err(|_| error_response(503, "Upload queue unavailable"))?;
+        match async_std::future::timeout(std::time::Duration::from_secs(120), receiver.recv()).await {
+            Ok(Ok(true)) => Ok(ok_response()),
+            Ok(_) => Err(error_response(502, "Upload unconfirmed")),
+            Err(_) => Err(error_response(408, "Upload timed out")),
+        }
     }
 
     async fn push_chunk_response(&self, message: &Object) -> Result<Object, Object> {

@@ -401,9 +401,12 @@ impl SharedNodeClient {
 
     async fn send_node_operation(&self, op: &str, request: Object) -> Result<Object, String> {
         let runtime = self.ensure().await?;
-        let timeout = if matches!(
+        let timeout = if op == "publisherPush" {
+            Some(Duration::from_secs(123))
+        } else if matches!(
             op,
             "acquire"
+                | "reviewResource"
                 | "retrieveBytes"
                 | "retrieveChunk"
                 | "acquireFeed"
@@ -669,6 +672,18 @@ impl SharedNodeClient {
             return Vec::new();
         };
         bytes_from_js(&response, "body").unwrap_or_default()
+    }
+
+    pub(crate) async fn push_publisher_chunk(&self, address: String, data: Uint8Array, stamp: Uint8Array) -> bool {
+        self.node_operation("publisherPush", |request| {
+            set_string(request, "address", &address);
+            set(request, "data", data.into());
+            set(request, "stamp", stamp.into());
+        }).await.is_ok()
+    }
+
+    pub(crate) async fn review_resource(&self, address: String) -> Uint8Array {
+        self.typed_bytes_operation("reviewResource", address).await
     }
 
     async fn typed_bytes_operation(&self, op: &str, address: String) -> Uint8Array {
